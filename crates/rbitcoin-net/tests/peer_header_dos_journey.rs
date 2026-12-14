@@ -2035,6 +2035,34 @@ async fn ancient_weaker_fork_disconnects(
         !kept.stop.load(Ordering::SeqCst),
         "noban keeps the session on an ancient weaker fork"
     );
+
+    peers.set_noban(false);
+    let manual = live_peer_as(
+        peers,
+        18472,
+        15,
+        rbitcoin_net::peers::PeerConnType::Manual,
+    );
+    let mut follow = PeerFollowState::new();
+    push(
+        hub,
+        &out_tx,
+        &mut follow,
+        Some(manual.as_ref()),
+        NetworkMessage::Headers(vec![fork_at(
+            tip - rbitcoin_net::peer::ANCIENT_TIP_BLOCKS - 1,
+            0xa1,
+        )]),
+    )
+    .await;
+    assert!(
+        !manual.stop.load(Ordering::SeqCst),
+        "a manual (--connect / addnode) peer 289 blocks under the tip keeps the session"
+    );
+    assert_eq!(
+        follow.ban_score, 0,
+        "a manual peer on an ancient weaker fork is not misbehavior"
+    );
 }
 
 /// Clearnet externalip, then onion and i2p on the same address book.

@@ -6082,6 +6082,31 @@ fn pending_root(
     root
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct HeaderPeerPolicy {
+    noban: bool,
+    manual: bool,
+}
+
+impl HeaderPeerPolicy {
+    fn from_session(session: Option<&crate::peers::LivePeer>) -> Self {
+        let Some(s) = session else {
+            return Self::default();
+        };
+        Self {
+            noban: s.session_noban(),
+            manual: s.conn_type == crate::peers::PeerConnType::Manual,
+        }
+    }
+
+    /// Dropping an explicit `--connect` / `addnode` peer for an ancient
+    /// weaker fork loops forever when that peer is the only chain source
+    /// (a private signet); same exemption as [`misbehavior_exempt`].
+    fn keeps_ancient_fork(self) -> bool {
+        self.noban || self.manual
+    }
+}
+
 /// Classify `headers` against the peer's `pending` map. The map comes back
 /// as it was: the staging below changes it in place and is undone here,
 /// so a message costs its own headers, not a copy of the map.
@@ -6091,7 +6116,7 @@ fn classify_headers(
     pending: &mut HashMap<BlockHash, bitcoin::block::Header>,
     requested_before: &HashSet<BlockHash>,
     have_bodies: &HashSet<BlockHash>,
-    noban: bool,
+    policy: HeaderPeerPolicy,
     no_base: &NoBaseMap,
 ) -> HeadersApply {
     let mut undo = PendingUndo::default();
@@ -6102,7 +6127,7 @@ fn classify_headers(
         &mut undo,
         requested_before,
         have_bodies,
-        noban,
+        policy,
         no_base,
     );
     undo.revert(pending);
@@ -6118,7 +6143,7 @@ fn classify_staged(
     undo: &mut PendingUndo,
     requested_before: &HashSet<BlockHash>,
     have_bodies: &HashSet<BlockHash>,
-    noban: bool,
+    policy: HeaderPeerPolicy,
     no_base: &NoBaseMap,
 ) -> HeadersApply {
     let n = headers.len();
@@ -6143,7 +6168,7 @@ fn classify_staged(
     let mut ask_from_tip = false;
     if n == 0 {
         // Empty headers is a failed getheaders response, not an announcement.
-    } else if !noban && headers_below_floor(hub, pending, headers, no_base) {
+    } else if !policy.noban && headers_below_floor(hub, pending, headers, no_base) {
         // Work stays under the floor from the pending headers alone. Do not
         // read parent headers, do not move this peer's best-known tip, and
         // do not ask for the next page of a batch we refused.
@@ -6227,14 +6252,16 @@ fn classify_staged(
             let announced_h = announced_headers_height(hub, pending, last);
             let work_cmp = announced_work_cmp(hub, pending, last);
             let our_tip = hub.tip_height().unwrap_or(0);
-            if announced_tip_is_hopeless(our_tip, announced_h, work_cmp) && !noban {
+            if announced_tip_is_hopeless(our_tip, announced_h, work_cmp)
+                && !policy.keeps_ancient_fork()
+            {
                 queue_batch_admits(&mut apply, headers);
                 apply.disconnect = Some((announced_h, our_tip));
                 return apply;
             }
             let mut stored = false;
             if !header_path_meets_minwork(hub, pending, last) {
-                if noban {
+                if policy.noban {
                     stored = note_stored_header_path(
                         hub,
                         &mut apply,
@@ -6734,7 +6761,7 @@ pub async fn on_headers(
     session: Option<&crate::peers::LivePeer>,
     headers: &[bitcoin::block::Header],
 ) -> Result<(), NetError> {
-    let noban = session.is_some_and(|s| s.session_noban());
+    let policy = HeaderPeerPolicy::from_session(session);
     let apply = if headers.is_empty() {
         // An empty reply reads neither the store nor the peer's maps, so it
         // takes no header permit and touches no pending headers.
@@ -6745,7 +6772,7 @@ pub async fn on_headers(
             &mut HashMap::new(),
             &none,
             &none,
-            noban,
+            policy,
             &follow.pending_no_base,
         )
     } else {
@@ -6765,7 +6792,7 @@ pub async fn on_headers(
                 &mut pending,
                 &requested,
                 &have_bodies,
-                noban,
+                policy,
                 &no_base,
             );
             (apply, pending)
